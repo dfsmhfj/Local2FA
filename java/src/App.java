@@ -36,6 +36,7 @@ final class App extends Ui {
     private static final int PAGE=12;
     private static final long IDLE=300_000L;
     private Vault vault;
+    private Batch pending;
 
     App(Path db, Clipboard clipboard) {
         file=db; this.clipboard=clipboard;
@@ -82,6 +83,7 @@ final class App extends Ui {
     }
     void shutdown() {
         generation++;
+        pending=null;
         vault=null; query=""; cancel=null; search=null;
         clocks.clear(); wipeFields(); body.removeAll();
     }
@@ -101,6 +103,7 @@ final class App extends Ui {
     }
     private void switchPage(boolean temp,String footer) {
         generation++;
+        pending=null;
         cancel=null; search=null; clocks.clear(); wipeFields();
         body.removeAll(); simple=temp;
         accounts.setFont(f(15,!temp));calculator.setFont(f(15,temp));
@@ -276,8 +279,9 @@ final class App extends Ui {
         search=filter;
         filter.setText(query);
         JButton add=primary("＋ 添加账号",()->editor(-1));
-        add.setPreferredSize(new Dimension(126,42));
-        top.line(row(filter,add),44);
+        JPanel actions=group(action("批量导入",this::batchScreen),add);
+        actions.setPreferredSize(new Dimension(260,42));
+        top.line(row(filter,actions),44);
         JLabel count=fieldLabel(""), remain=caption("");
         top.space(7);top.line(row(count,remain),25);
         area.add(top,BorderLayout.NORTH);
@@ -312,7 +316,7 @@ final class App extends Ui {
                 JLabel t=title(needle.isEmpty()?"还没有保存账号":"没有匹配的账号");
                 t.setHorizontalAlignment(SwingConstants.CENTER);
                 text.line(t,35);
-                JLabel help=caption(needle.isEmpty()?"点击右上角「添加账号」，也可以导入加密备份。":"请尝试其他名称或账号。");
+                JLabel help=caption(needle.isEmpty()?"点击「添加账号」或「批量导入」，也可以导入加密备份。":"请尝试其他名称或账号。");
                 help.setHorizontalAlignment(SwingConstants.CENTER);
                 text.line(help,30); empty.add(text);
                 container.add(empty);
@@ -409,6 +413,73 @@ final class App extends Ui {
         opts.setPreferredSize(new Dimension(300,34));
         card.add(opts,BorderLayout.SOUTH);
         return card;
+    }
+    private void batchScreen() {
+        if (vault==null || busy) return;
+        switchPage(false,"只在本机处理，确认后加密保存。请注意清理剪贴板。");
+        long screen=generation;
+        Stack s=new Stack();
+        s.line(title("批量导入"),34);s.space(5);
+        s.line(caption("每行一个账号。链接后用 ---- 或空格隔开的说明会自动忽略。"),25);
+        s.line(label("账号----密码----2FA----邮箱验证码获取链接",15,true,GREEN),29);
+        s.space(13);
+        JLabel result=fieldLabel("等待粘贴，预览中不会显示账号或敏感字段。");
+        DefaultListModel<String> notes=new DefaultListModel<>();
+        notes.addElement("有问题的行和重复账号会在这里列出行号。");
+        JList<String> details=new JList<>(notes);
+        details.setFont(f(13,false));details.setFixedCellHeight(26);
+        details.setBackground(PAPER);details.setForeground(INK);
+        details.setSelectionBackground(PAPER);details.setSelectionForeground(INK);
+        details.setBorder(new EmptyBorder(6,10,6,10));
+        JScrollPane scroll=new JScrollPane(details);
+        scroll.setBorder(null);
+        JButton save=primary("确认导入",()->{
+            if (screen!=generation || busy || pending==null || pending.rows.isEmpty()) return;
+            Vault session=vault;
+            int count=pending.rows.size(), skipped=pending.skipped.size();
+            List<Vault.Entry> next=new ArrayList<>(pending.rows);
+            next.addAll(session.rows);
+            runTask("正在加密保存…",()->session.update(next), updated->{
+                vault=updated;query="";page=0;listing();
+                notice("已加密导入 "+count+" 条，跳过 "+skipped+" 条。",false);
+            });
+        });
+        save.setEnabled(false);
+        Runnable paste=()->{
+            if (screen!=generation || busy || vault==null) return;
+            pending=null;save.setEnabled(false);notes.clear();resetStatus();
+            result.setText("没有待导入的记录，请重新粘贴。");
+            try {
+                Object data=clipboard.getData(DataFlavor.stringFlavor);
+                if (!(data instanceof String text)) throw new Vault.Problem("请先复制纯文本。");
+                if (screen!=generation || vault==null) return;
+                Batch preview=Batch.parse(text,vault.rows);
+                result.setText(preview.summary());
+                if (preview.skipped.isEmpty()) notes.addElement("格式检查通过，可以确认导入。");
+                else notes.addAll(preview.skipped);
+                if (!preview.rows.isEmpty()) {
+                    pending=preview;
+                    save.setEnabled(true);
+                } else notice("没有可导入的记录，请检查上方的行号。",true);
+            } catch (Vault.Problem e) {
+                notice(e.getMessage(),true);
+            } catch (java.io.IOException | UnsupportedFlavorException | IllegalStateException e) {
+                notice("无法读取剪贴板文本，请复制后重试。",true);
+            }
+        };
+        JButton pasteButton=action("粘贴并检查     Ctrl + V",paste);
+        pasteButton.setName("paste-batch");
+        // A focused list would normally intercept Ctrl+V, so bind it there as well.
+        key(s,"ctrl V",paste);
+        details.getInputMap().put(KeyStroke.getKeyStroke("ctrl V"),"ctrl V");
+        details.getActionMap().put("ctrl V",s.getActionMap().get("ctrl V"));
+        s.line(pasteButton,47);s.space(16);
+        s.line(result,28);s.space(6);s.line(scroll,122);s.space(8);
+        s.line(caption("同名账号保留原记录。再次粘贴会替换本次预览。"),24);
+        s.add(Box.createVerticalGlue());
+        cancel=this::home;
+        s.line(group(action("取消",cancel),save),46);
+        card(s,pasteButton);
     }
     private void editor(int index) {
         boolean fresh=index<0;
@@ -558,6 +629,10 @@ final class App extends Ui {
             首次使用请设置至少 12 个字符的独立主密码。忘记后无法找回。
             账号、密码、2FA 密钥、邮箱链接分别保存。链接不会自动打开。
             可直接复制动态码。「查看」最多显示 8 秒。Ctrl + F 搜索账号。
+
+            批量导入
+            每行粘贴 账号----密码----2FA----邮箱验证码获取链接。
+            检查行号后确认导入。同名账号会跳过，链接后的说明会忽略。
 
             隐私与锁定
             主密码用于加密账号库。能解锁的人可同时取得密码和 2FA 密钥。
