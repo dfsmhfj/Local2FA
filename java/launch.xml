@@ -1,0 +1,17 @@
+<launch4jConfig>
+  <headerType>gui</headerType>
+  <outfile>Local2FA-Java.exe</outfile>
+  <jar>local2fa.jar</jar>
+  <dontWrapJar>false</dontWrapJar>
+  <errTitle>Local2FA</errTitle>
+  <icon>app.ico</icon>
+  <jre>
+    <path>%JAVA_HOME%;%PATH%</path>
+    <requiresJdk>false</requiresJdk>
+    <requires64Bit>true</requires64Bit>
+    <minVersion>21</minVersion>
+  </jre>
+  <messages>
+    <jreNotFoundErr>Install Java 21 or newer (64-bit) and set JAVA_HOME or PATH to start Local2FA.</jreNotFoundErr>
+  </messages>
+</launch4jConfig>
