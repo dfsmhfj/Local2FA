@@ -1,3 +1,4 @@
+use crate::batch::{Batch, MAX_UNITS, TOO_LONG};
 use crate::vault::{totp, Entry, Res, Vault};
 use std::{
     cell::RefCell,
@@ -51,6 +52,9 @@ const COPY_USER: u16 = 29;
 const COPY_PASS: u16 = 30;
 const COPY_LINK: u16 = 31;
 const COPY_SECRET: u16 = 32;
+const BATCH: u16 = 33;
+const PASTE_BATCH: u16 = 34;
+const SAVE_BATCH: u16 = 35;
 const QUERY: u16 = 40;
 const LIST: u16 = 41;
 const TIME: u16 = 42;
@@ -111,6 +115,36 @@ unsafe fn copy(owner: HWND, s: &str) -> Res<()> {
     }
     Ok(())
 }
+// Read CF_UNICODETEXT only on an explicit paste. The clipboard belongs to Windows.
+unsafe fn read_paste(owner: HWND) -> Res<Zeroizing<String>> {
+    let err = "剪贴板中没有可用的文本，请复制后重试。";
+    if OpenClipboard(owner) == 0 {
+        return Err("剪贴板正在使用中，请重试。");
+    }
+    let handle = GetClipboardData(13);
+    let data = if handle.is_null() {
+        null()
+    } else {
+        GlobalLock(handle) as *const u16
+    };
+    let result = if data.is_null() {
+        Err(err)
+    } else {
+        let size = (GlobalSize(handle) / 2).min(MAX_UNITS + 1);
+        let raw = std::slice::from_raw_parts(data, size);
+        let parsed = match raw.iter().position(|&u| u == 0) {
+            Some(n) => String::from_utf16(&raw[..n])
+                .map(Zeroizing::new)
+                .map_err(|_| err),
+            None if size > MAX_UNITS => Err(TOO_LONG),
+            None => Err(err),
+        };
+        GlobalUnlock(handle);
+        parsed
+    };
+    CloseClipboard();
+    result
+}
 unsafe fn picker(owner: HWND, save: bool) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut path = [0u16; 2048];
@@ -146,6 +180,7 @@ enum Page {
     Edit(Option<usize>),
     Delete(usize),
     Import,
+    Batch,
     Change,
     Temp,
 }
@@ -154,6 +189,7 @@ struct App {
     db: PathBuf,
     page: Page,
     vault: Option<Vault>,
+    pending: Option<Batch>,
     backup: Option<PathBuf>,
     matches: Vec<usize>,
     fonts: [HFONT; 5],
@@ -198,6 +234,7 @@ impl App {
             db,
             page,
             vault: None,
+            pending: None,
             backup: None,
             matches: vec![],
             fonts,
@@ -329,6 +366,7 @@ impl App {
     }
     unsafe fn draw(&mut self, page: Page) {
         self.hide();
+        self.pending = None;
         self.page = page;
         self.shown_second = 0;
         self.matches.clear();
@@ -421,7 +459,7 @@ impl App {
                     QUERY,
                     "",
                     WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-                    [27, 127, 360, 36],
+                    [27, 127, 262, 36],
                     0,
                 );
                 SendMessageW(search, EM_SETMARGINS, 3, 10 | (10 << 16));
@@ -431,7 +469,8 @@ impl App {
                     1,
                     w!("搜索名称或账号     Ctrl + F") as isize,
                 );
-                self.btn(ADD, "＋ 添加账号", 398, 127, 129, 36);
+                self.btn(BATCH, "批量导入", 298, 127, 104, 36);
+                self.btn(ADD, "＋ 添加账号", 411, 127, 116, 36);
                 self.label(INFO, "", 27, 181, 330, 1);
                 self.label(TIME, "", 388, 181, 139, 4);
                 let list = self.control(
@@ -465,6 +504,59 @@ impl App {
                 self.btn(CHANGE, "修改主密码", 362, 521, 165, 36);
                 self.filter();
                 self.msg("5 分钟无操作自动锁定   ·   Ctrl + L 立即锁定");
+            }
+            Page::Batch => {
+                focus = PASTE_BATCH;
+                self.label(100, "批量导入", 27, 129, 500, 2);
+                self.label(
+                    103,
+                    "每行一个账号。链接后用 ---- 或空格隔开的说明会自动忽略。",
+                    27,
+                    172,
+                    500,
+                    0,
+                );
+                self.label(
+                    102,
+                    "账号----密码----2FA----邮箱验证码获取链接",
+                    27,
+                    202,
+                    500,
+                    1,
+                );
+                self.btn(PASTE_BATCH, "粘贴并检查     Ctrl + V", 27, 245, 500, 43);
+                self.label(
+                    INFO,
+                    "等待粘贴，预览中不会显示账号或敏感字段。",
+                    27,
+                    312,
+                    500,
+                    1,
+                );
+                self.control(
+                    w!("LISTBOX"),
+                    LIST,
+                    "",
+                    WS_BORDER
+                        | WS_VSCROLL
+                        | WS_TABSTOP
+                        | (LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS) as u32,
+                    [27, 346, 500, 122],
+                    0,
+                );
+                self.batch_note("有问题的行和重复账号会在这里列出行号。");
+                self.label(
+                    0,
+                    "同名账号保留原记录。再次粘贴会替换本次预览。",
+                    27,
+                    481,
+                    500,
+                    4,
+                );
+                self.btn(BACK, "取消", 27, 523, 195, 43);
+                self.btn(SAVE_BATCH, "确认导入", 232, 523, 295, 43);
+                EnableWindow(self.at(SAVE_BATCH), 0);
+                self.msg("只在本机处理，确认后加密保存。请注意清理剪贴板。");
             }
             Page::Edit(idx) => {
                 self.label(
@@ -626,7 +718,7 @@ impl App {
             self.at(INFO),
             if n == 0 {
                 if query.is_empty() {
-                    "暂无记录，请添加账号或导入备份"
+                    "暂无记录，请添加账号或批量导入"
                 } else {
                     "没有找到匹配的账号"
                 }
@@ -747,6 +839,35 @@ impl App {
             Page::Create
         });
     }
+    unsafe fn batch_note(&self, note: &str) {
+        SendMessageW(self.at(LIST), LB_ADDSTRING, 0, wide(note).as_ptr() as isize);
+    }
+    unsafe fn preview_batch(&mut self, input: Res<Zeroizing<String>>) -> Res<()> {
+        self.pending = None;
+        EnableWindow(self.at(SAVE_BATCH), 0);
+        SendMessageW(self.at(LIST), LB_RESETCONTENT, 0, 0);
+        set(self.at(INFO), "没有待导入的记录，请重新粘贴。");
+        let batch = Batch::parse(&input?, &self.vault.as_ref().ok_or("请先解锁。")?.rows)?;
+        set(self.at(INFO), &batch.summary());
+        if batch.skipped.is_empty() {
+            self.batch_note("格式检查通过，可以确认导入。");
+        } else {
+            SendMessageW(self.at(LIST), WM_SETREDRAW, 0, 0);
+            for note in &batch.skipped {
+                self.batch_note(note);
+            }
+            SendMessageW(self.at(LIST), WM_SETREDRAW, 1, 0);
+            InvalidateRect(self.at(LIST), null(), 1);
+        }
+        if !batch.rows.is_empty() {
+            self.pending = Some(batch);
+            EnableWindow(self.at(SAVE_BATCH), 1);
+            self.msg("只导入通过检查的记录。取消或锁定会清空预览。");
+        } else {
+            self.msg("没有可导入的记录，请检查上方的行号。");
+        }
+        Ok(())
+    }
     unsafe fn command(&mut self, id: u16) -> Res<()> {
         let page = self.page;
         let locked = "请先解锁。";
@@ -799,6 +920,18 @@ impl App {
                 self.draw(Page::Home);
             }
             ADD if page == Page::Home => self.draw(Page::Edit(None)),
+            BATCH if page == Page::Home => self.draw(Page::Batch),
+            PASTE_BATCH if page == Page::Batch => self.preview_batch(read_paste(self.w))?,
+            SAVE_BATCH if page == Page::Batch => {
+                let pending = self.pending.as_ref().ok_or("请先粘贴并检查。")?;
+                let count = pending.rows.len();
+                let skipped = pending.skipped.len();
+                let v = self.vault.as_mut().ok_or(locked)?;
+                let next = pending.rows.iter().chain(&v.rows).cloned().collect();
+                v.commit(&self.db, next)?;
+                self.draw(Page::Home);
+                self.msg(&format!("已加密导入 {count} 条，跳过 {skipped} 条。"));
+            }
             EDIT if page == Page::Home => self.draw(Page::Edit(Some(self.index()?))),
             SAVE => {
                 if let Page::Edit(idx) = page {
@@ -929,7 +1062,7 @@ impl App {
             }
             HELP => {
                 self.hide();
-                MessageBoxW(self.w,w!("首次使用请设置至少 12 个字符的独立主密码，忘记后无法找回。\n账号、密码、2FA 密钥和邮箱链接加密保存在本机，链接不会自动打开。\n\n先选中账号，再点击按钮复制所需内容。敏感字段仅短暂显示。\n能解锁账号库的人也能取得密码和 2FA 密钥。锁定不会清空系统剪贴板。\n\n5 分钟无操作、切换到临时计算或按 Ctrl + L 会锁定并丢弃未保存的编辑。\n临时计算使用 6 位 TOTP、SHA-1、30 秒周期，取决于设备时间。\n\n定期导出加密备份，使用导出时的主密码导入。重复项会跳过。\n保存位置   %LOCALAPPDATA%\\Local2FA\\accounts.2fav"),w!("使用说明"),MB_OK|MB_ICONINFORMATION);
+                MessageBoxW(self.w,w!("首次使用请设置至少 12 个字符的独立主密码，忘记后无法找回。\n账号、密码、2FA 密钥和邮箱链接加密保存在本机，链接不会自动打开。\n\n批量导入时，每行粘贴 账号----密码----2FA----邮箱验证码获取链接。\n检查行号后确认导入。同名账号会跳过，链接后的说明会忽略。\n\n先选中账号，再点击按钮复制所需内容。敏感字段仅短暂显示。\n能解锁账号库的人也能取得密码和 2FA 密钥。锁定不会清空系统剪贴板。\n\n5 分钟无操作、切换到临时计算或按 Ctrl + L 会锁定并丢弃未保存的编辑。\n临时计算使用 6 位 TOTP、SHA-1、30 秒周期，取决于设备时间。\n\n定期导出加密备份，使用导出时的主密码导入。重复项会跳过。\n保存位置   %LOCALAPPDATA%\\Local2FA\\accounts.2fav"),w!("使用说明"),MB_OK|MB_ICONINFORMATION);
                 self.tick();
             }
             _ => {}
@@ -950,8 +1083,10 @@ impl App {
 
 unsafe fn button_paint(item: &DRAWITEMSTRUCT) {
     let id = item.CtlID as u16;
-    let primary = matches!(id, ADD | SAVE | LOGIN | COPY_CODE | RECOVER | RESET)
-        || (id == TEMP && !GetDlgItem(GetParent(item.hwndItem), DEMO.into()).is_null())
+    let primary = matches!(
+        id,
+        ADD | SAVE | LOGIN | COPY_CODE | RECOVER | RESET | SAVE_BATCH
+    ) || (id == TEMP && !GetDlgItem(GetParent(item.hwndItem), DEMO.into()).is_null())
         || (id == MAIN && GetDlgItem(GetParent(item.hwndItem), DEMO.into()).is_null());
     let disabled = item.itemState & ODS_DISABLED != 0;
     let danger = matches!(id, REMOVE | CONFIRM);
@@ -1160,6 +1295,8 @@ pub fn run() {
                     let key = m.wParam as u16;
                     let action = if ctrl && key == b'L' as u16 && app.vault.is_some() {
                         LOCK
+                    } else if ctrl && key == b'V' as u16 && app.page == Page::Batch {
+                        PASTE_BATCH
                     } else if ctrl && key == b'F' as u16 && app.page == Page::Home {
                         SetFocus(app.at(QUERY));
                         return true;
@@ -1181,6 +1318,7 @@ pub fn run() {
                                 Page::Home => EDIT,
                                 Page::Change => RESET,
                                 Page::Import => RECOVER,
+                                Page::Batch => PASTE_BATCH,
                                 Page::Delete(_) => BACK,
                             }
                         }
@@ -1271,12 +1409,42 @@ fn account_views() {
         app.tick();
         assert!(app.vault.is_none() && app.page == Page::Unlock);
         set(app.at(FIRST), "For Test Only 中文!!");
-        app.command(LOGIN).unwrap();
+        // An actual login button event records new activity after the forced timeout.
+        app.invoke(LOGIN);
+        assert!(app.page == Page::Home && app.matches.len() == 1);
         app.command(EDIT).unwrap();
         app.command(REMOVE).unwrap();
         app.command(CONFIRM).unwrap();
-        assert!(app.matches.is_empty());
+        assert!(app.page == Page::Home && app.vault.as_ref().unwrap().rows.is_empty());
+        app.command(BATCH).unwrap();
+        let sample = "name----sample----JBSWY3DPEHPK3PXP----https://example.invalid/m----说明\nbad";
+        app.preview_batch(Ok(Zeroizing::new(sample.to_owned())))
+            .unwrap();
+        assert!(app.vault.as_ref().unwrap().rows.is_empty());
+        assert!(app.get(INFO).contains("可导入 1 条"));
+        assert!(app.preview_batch(Err("无文本")).is_err());
+        assert!(app.command(SAVE_BATCH).is_err());
+        app.preview_batch(Ok(Zeroizing::new(sample.to_owned())))
+            .unwrap();
+        app.command(BACK).unwrap();
+        assert!(app.pending.is_none() && app.matches.is_empty());
+        app.command(BATCH).unwrap();
+        app.preview_batch(Ok(Zeroizing::new(sample.to_owned())))
+            .unwrap();
+        app.command(SAVE_BATCH).unwrap();
+        assert!(
+            app.pending.is_none() && app.selected().unwrap().0[3] == "https://example.invalid/m"
+        );
+        let saved = Vault::open(&db, "For Test Only 中文!!").unwrap();
+        assert!(saved.rows.len() == 1 && saved.rows[0].0[1] == "sample");
+        app.command(BATCH).unwrap();
+        app.preview_batch(Ok(Zeroizing::new(sample.to_owned())))
+            .unwrap();
+        assert!(app.pending.is_none() && app.get(INFO).contains("重复 1 条"));
+        app.preview_batch(Ok(Zeroizing::new(sample.replace("name", "new"))))
+            .unwrap();
         app.command(TEMP).unwrap();
+        assert!(app.pending.is_none());
         app.command(DEMO).unwrap();
         assert_eq!(
             app.get(CODE).chars().filter(|c| c.is_ascii_digit()).count(),
